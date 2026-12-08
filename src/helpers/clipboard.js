@@ -4,7 +4,18 @@ const { killProcess } = require("../utils/process");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const crypto = require("crypto");
 const debugLogger = require("./debugLogger");
+const {
+  parseFastPasteStdout,
+  buildPasteRecord,
+  buildRestoreRecord,
+} = require("./windowsPasteTelemetry");
+const {
+  writeTextVerified,
+  shouldRestoreClipboard,
+  planClipboardSnapshot,
+} = require("./clipboardWriteVerifier");
 
 const CACHE_TTL_MS = 30000;
 
@@ -53,13 +64,34 @@ const PASTE_DELAYS = {
   linux: 50,
 };
 
+// Windows restores wait 500ms: the previous 80ms fired before the target app
+// had finished reading CF_UNICODETEXT, which pasted the restored (stale) text.
 const RESTORE_DELAYS = {
   darwin: 450,
-  win32_nircmd: 80,
-  win32_pwsh: 80,
+  win32_fast: 500,
+  win32_nircmd: 500,
+  win32_pwsh: 500,
   linux: 200,
   linux_kde_wayland: 600,
 };
+
+// A queued Windows paste waits for its predecessor at most this long, then runs
+// anyway. Above today's worst case (~9 s: fast-paste 2 s + nircmd 2 s +
+// PowerShell 5 s timeouts plus paste delays), so it only fires on a real hang.
+const WINDOWS_PASTE_QUEUE_MAX_WAIT_MS = 15000;
+
+/**
+ * Windows only (T2): append one keystroke attempt to `ctx.attempts`, so the
+ * "Windows paste" record attributes method/exitCode/spawnMs to the attempt that
+ * actually ran last instead of a last-writer-wins `ctx.exitCode` (finding 3).
+ * `result` is `ok` / `exit_nonzero` / `spawn_error` / `timeout`; no error
+ * message or stderr is ever recorded.
+ */
+function recordWindowsAttempt(ctx, attempt) {
+  if (!ctx || typeof ctx !== "object") return;
+  if (!Array.isArray(ctx.attempts)) ctx.attempts = [];
+  ctx.attempts.push(attempt);
+}
 
 function writeClipboardInRenderer(webContents, text) {
   if (!webContents || !webContents.executeJavaScript) {
@@ -83,6 +115,23 @@ class ClipboardManager {
     this.linuxFastPasteChecked = false;
     this.portalDenied = false;
     this._kwinScriptPath = null;
+    // Windows only: the restore owned by the latest paste, as
+    // `{ timeoutId, original, expectedText }`. Published as a reservation
+    // (`timeoutId: null`) before the async paste starts, armed by
+    // `_armWindowsRestore`, taken over by `_takePendingRestore`.
+    // See `planClipboardSnapshot`.
+    this._pendingRestore = null;
+    // Windows only: settles when the latest queued `pasteText` call settles.
+    // Never rejects, so one failed paste cannot block the next.
+    // Each link is `{ started, startedAt, settled }`: `started` resolves when
+    // that paste begins running and `startedAt` records that moment
+    // (`Date.now()`); `settled` resolves when it resolves or rejects. The initial
+    // link has no paste behind it: `startedAt: null` means no queue cap applies.
+    this._windowsPasteChain = {
+      started: Promise.resolve(),
+      startedAt: null,
+      settled: Promise.resolve(),
+    };
 
     process.on("exit", () => {
       if (this._kwinScriptPath) {
@@ -617,8 +666,48 @@ class ClipboardManager {
     }
   }
 
-  _restoreClipboard(original) {
-    if (!original) return;
+  /**
+   * Restore the pre-paste clipboard snapshot.
+   *
+   * `expectedText` is optional. Callers that omit it (macOS, Linux) keep the
+   * historical unconditional restore; Windows callers pass what they wrote so
+   * the guard can skip the restore when a third party now owns the clipboard.
+   */
+  _restoreClipboard(original, expectedText) {
+    if (!original) return { restored: false, reason: "no_original" };
+
+    // Only the guarded (Windows) callers pay for the re-read; the 1-arg macOS/Linux
+    // sites resolve to "unguarded" regardless, so they keep their exact old cost.
+    // This condition must stay identical to the one `shouldRestoreClipboard` uses
+    // to return "unguarded", or a non-string expectedText would pay for the reads
+    // and then be ignored anyway.
+    let currentText = null;
+    let currentFormats = null;
+    if (typeof expectedText === "string") {
+      try {
+        currentText = clipboard.readText();
+      } catch {
+        currentText = null;
+      }
+      // Formats disambiguate an empty read-back: it is our cleared text, or it is
+      // a third party's image/files/HTML that readText() cannot see.
+      try {
+        currentFormats = clipboard.availableFormats();
+      } catch {
+        currentFormats = null;
+      }
+    }
+
+    const { restore, reason } = shouldRestoreClipboard({
+      expectedText,
+      currentText,
+      currentFormats,
+    });
+    if (!restore) {
+      this.safeLog("⏭️ Clipboard restore skipped", { reason });
+      return { restored: false, reason };
+    }
+
     if (original.type === "image") {
       if (!original.data.isEmpty()) clipboard.writeImage(original.data);
     } else if (original.type === "html") {
@@ -627,6 +716,153 @@ class ClipboardManager {
       clipboard.writeText(original.data);
     }
     this.safeLog("🔄 Clipboard restored");
+    return { restored: true, reason };
+  }
+
+  /**
+   * Windows only: take ownership of the pending restore, if any. Cancels its
+   * timer and empties the slot, so the previous paste can no longer restore
+   * (and, if it is still in flight, can no longer arm — see
+   * `_armWindowsRestore`).
+   *
+   * @returns {{timeoutId: unknown, original: unknown, expectedText: unknown} | null}
+   */
+  _takePendingRestore() {
+    const entry = this._pendingRestore;
+    if (!entry) return null;
+    if (entry.timeoutId != null) clearTimeout(entry.timeoutId);
+    this._pendingRestore = null;
+    return entry;
+  }
+
+  /**
+   * Windows only: arm the guarded restore of `original` after `delayMs`.
+   *
+   * When `entry` (the paste's reservation) is given but is no longer the slot's
+   * current entry, a newer paste took this snapshot over: nothing is armed.
+   * The timer frees the slot only while it still holds this entry, so it can
+   * never wipe a newer paste's reservation.
+   */
+  _armWindowsRestore(entry, original, expectedText, delayMs) {
+    if (entry && this._pendingRestore !== entry) {
+      this.safeLog("⏭️ Clipboard restore not armed", { reason: "superseded" });
+      return null;
+    }
+    const target = entry || {};
+    if (target.timeoutId != null) clearTimeout(target.timeoutId);
+    target.original = original;
+    target.expectedText = expectedText;
+    target.timeoutId = setTimeout(() => {
+      if (this._pendingRestore === target) this._pendingRestore = null;
+      const { restored, reason } = this._restoreClipboard(original, expectedText);
+      try {
+        this._logWindowsRestore(target.pasteId, restored, reason, original);
+      } catch {
+        // Telemetry must never break a restore.
+      }
+    }, delayMs);
+    // Published so a dictation starting inside this window decides from the
+    // live clipboard whether to inherit the snapshot (`planClipboardSnapshot`).
+    this._pendingRestore = target;
+    return target;
+  }
+
+  /**
+   * Windows only: the `"Windows paste restore"` follow-up record (TM-1 b), plus
+   * a warn when the restore was skipped (TM-2). Built from the allow-list only.
+   */
+  _logWindowsRestore(pasteId, restored, reason, original) {
+    const record = buildRestoreRecord({
+      pasteId,
+      restoreSkipped: !restored,
+      restoreSkipReason: restored ? null : reason,
+      restoreType: original ? original.type : null,
+    });
+    debugLogger.debug("Windows paste restore", record, "clipboard");
+    if (record.restoreSkipped) {
+      debugLogger.warn(
+        "Windows paste: restore skipped",
+        {
+          pasteId: record.pasteId,
+          restoreSkipReason: record.restoreSkipReason,
+          restoreType: record.restoreType,
+        },
+        "clipboard"
+      );
+    }
+  }
+
+  /**
+   * Windows only: the MAIN `"Windows paste"` record (TM-1 a) and its anomaly
+   * warns (TM-2). Attribution comes from the per-attempt log each keystroke
+   * helper appends to `ctx.attempts`: `method` / `exitCode` / `spawnMs` belong
+   * to the attempt that ran last, `fallbackFrom` / `fallbackReason` to the
+   * first one when a fallback happened.
+   */
+  _logWindowsPaste({ meta, text, outcome, writeResult, ctx, snapshotPlan, restoreState, startTime }) {
+    const attempts = (ctx && Array.isArray(ctx.attempts) && ctx.attempts) || [];
+    const first = attempts[0] || null;
+    const last = attempts[attempts.length - 1] || null;
+    const fellBack = attempts.length > 1;
+    const fastPaste = attempts.find((attempt) => attempt.stdout) || null;
+    const record = buildPasteRecord({
+      pasteId: meta && meta.pasteId,
+      method: outcome === "skipped" ? "skipped" : last && last.method,
+      fallbackFrom: fellBack ? first.method : null,
+      fallbackReason: fellBack ? first.result : null,
+      textLength: typeof text === "string" ? text.length : null,
+      writeVerified: writeResult ? writeResult.verified : null,
+      writeAttempts: writeResult ? writeResult.attempts : null,
+      writeMismatchKind: writeResult ? writeResult.mismatchKind : null,
+      spawnMs: last && last.spawnMs,
+      exitCode: last && last.exitCode,
+      stdoutToken: fastPaste && fastPaste.stdout.token,
+      windowClass: fastPaste && fastPaste.stdout.windowClass,
+      keystroke: fastPaste && fastPaste.stdout.keystroke,
+      restoreDelayMs: ctx && ctx.restoreDelayMs,
+      totalMs: Date.now() - startTime,
+      outcome,
+      writeElapsedMs: writeResult ? writeResult.elapsedMs : null,
+      snapshotPlan,
+      restoreState,
+      queueWaitMs: meta && meta.queueWaitMs,
+    });
+    debugLogger.debug("Windows paste", record, "clipboard");
+
+    const { pasteId } = record;
+    if (record.writeVerified === false) {
+      debugLogger.warn(
+        "Windows paste: write unverified",
+        {
+          pasteId,
+          writeMismatchKind: record.writeMismatchKind,
+          writeAttempts: record.writeAttempts,
+        },
+        "clipboard"
+      );
+    }
+    if (fellBack) {
+      debugLogger.warn(
+        "Windows paste: fallback taken",
+        {
+          pasteId,
+          method: record.method,
+          fallbackFrom: record.fallbackFrom,
+          fallbackReason: record.fallbackReason,
+        },
+        "clipboard"
+      );
+    }
+    // One warn per paste, for the last attempt that exited non-zero.
+    const nonZero = [...attempts].reverse().find((attempt) => attempt.result === "exit_nonzero");
+    if (nonZero) {
+      const nonZeroRecord = buildPasteRecord({ method: nonZero.method, exitCode: nonZero.exitCode });
+      debugLogger.warn(
+        "Windows paste: non-zero exit",
+        { pasteId, method: nonZeroRecord.method, exitCode: nonZeroRecord.exitCode },
+        "clipboard"
+      );
+    }
   }
 
   safeLog(...args) {
@@ -667,16 +903,152 @@ class ClipboardManager {
     }
   }
 
-  async pasteText(text, options = {}) {
+  /**
+   * Paste `text` into the focused app.
+   *
+   * Windows only: pastes run one at a time. Each call starts after the previous
+   * Windows `pasteText` call has SETTLED (resolved or rejected) — never after its
+   * restore timer — so no paste can observe another one mid-write. Each caller
+   * still gets its own result or rejection. Other platforms are not queued.
+   *
+   * The wait is bounded by `WINDOWS_PASTE_QUEUE_MAX_WAIT_MS`, counted from the
+   * predecessor's actual START timestamp — not from when this call was queued
+   * (which would let a third paste overlap a slow-but-settling second one), and
+   * not from when this call observed the start (a paste queued 60 s into a hang
+   * would wait another full cap). Once the cap has already elapsed the paste
+   * runs at once. A predecessor that never settles delays only the paste right
+   * after it; later pastes chain on their own predecessor. The warn's
+   * `waitedMs` is the time since the predecessor started.
+   */
+  pasteText(text, options = {}) {
+    if (process.platform !== "win32") {
+      return this._pasteTextNow(text, options);
+    }
+    // Telemetry correlation (T2): one id per Windows paste, shared by its MAIN
+    // and RESTORE records; `queueWaitMs` is kept out of `totalMs`.
+    const pasteId = crypto.randomUUID();
+    const queuedAt = Date.now();
+    const previous = this._windowsPasteChain;
+    let markStarted;
+    const started = new Promise((resolve) => {
+      markStarted = resolve;
+    });
+    const link = { started, startedAt: null, settled: null };
+    // Neither `previous.started` nor `previous.settled` ever rejects.
+    const turn = previous.started.then(
+      () =>
+        new Promise((resolve) => {
+          let capTimer = null;
+          const predecessorStartedAt = previous.startedAt;
+          if (predecessorStartedAt !== null) {
+            const remainingMs = Math.max(
+              0,
+              WINDOWS_PASTE_QUEUE_MAX_WAIT_MS - (Date.now() - predecessorStartedAt)
+            );
+            capTimer = setTimeout(() => {
+              debugLogger.warn(
+                "Windows paste queue: previous paste did not settle",
+                { pasteId, waitedMs: Date.now() - predecessorStartedAt },
+                "clipboard"
+              );
+              resolve();
+            }, remainingMs);
+          }
+          // An already-settled predecessor wins even over a 0 ms cap: this
+          // callback is a microtask, the cap timer a macrotask.
+          previous.settled.then(() => {
+            if (capTimer !== null) clearTimeout(capTimer);
+            resolve();
+          });
+        })
+    );
+    const run = turn.then(() => {
+      link.startedAt = Date.now();
+      markStarted();
+      return this._pasteTextNow(text, options, {
+        pasteId,
+        queueWaitMs: link.startedAt - queuedAt,
+      });
+    });
+    link.settled = run.then(
+      () => undefined,
+      () => undefined
+    );
+    this._windowsPasteChain = link;
+    return run;
+  }
+
+  // `meta` is internal (win32 only): `{ pasteId, queueWaitMs }` from `pasteText`.
+  async _pasteTextNow(text, options = {}, meta = {}) {
     const startTime = Date.now();
     const platform = process.platform;
     let method = "unknown";
+    let writeResult = null;
     const webContents = options.webContents;
     const allowClipboardFallback = options.allowClipboardFallback === true;
+    // Windows only: this paste's slot entry, and the snapshot it inherited.
+    let reservation = null;
+    let carried = null;
+    // Windows only telemetry state (T2): the keystroke context, the paste's
+    // outcome and its snapshot decision.
+    let windowsCtx = null;
+    let windowsOutcome = null;
+    let snapshotPlan = null;
 
     try {
       const shouldRestore = options.restoreClipboard !== false;
-      const originalClipboard = shouldRestore ? this._saveClipboard() : null;
+      let originalClipboard = null;
+      if (shouldRestore) {
+        // Windows only (NR-1): when a previous dictation still owns a restore,
+        // the clipboard may hold OUR last transcript, and a fresh snapshot would
+        // later hand it back to the user as their "original". Take that restore
+        // over (its timer is cancelled either way: with identical transcripts a
+        // stale timer would read `ours` and restore mid-paste) and inherit its
+        // snapshot only while the live clipboard is still ours.
+        const pending = platform === "win32" ? this._takePendingRestore() : null;
+        if (pending) {
+          let currentText = null;
+          let currentFormats = null;
+          try {
+            currentText = clipboard.readText();
+          } catch {
+            currentText = null;
+          }
+          try {
+            currentFormats = clipboard.availableFormats();
+          } catch {
+            currentFormats = null;
+          }
+          const plan = planClipboardSnapshot({
+            pendingRestore: pending,
+            currentText,
+            currentFormats,
+          });
+          if (plan.reuse) {
+            originalClipboard = plan.original;
+            carried = { original: pending.original, expectedText: pending.expectedText };
+          } else {
+            originalClipboard = this._saveClipboard();
+          }
+          snapshotPlan = plan.reason;
+          this.safeLog("🧷 Clipboard snapshot plan", { reason: plan.reason });
+        } else {
+          originalClipboard = this._saveClipboard();
+          if (platform === "win32") snapshotPlan = "fresh";
+        }
+        if (platform === "win32") {
+          // Reserve the slot BEFORE the async write/paste, so a paste starting
+          // while this one is in flight takes this snapshot over instead of
+          // finding the slot empty and snapshotting our transcript.
+          reservation = {
+            original: originalClipboard,
+            expectedText: text,
+            timeoutId: null,
+            pasteId: meta ? meta.pasteId : null,
+          };
+          this._pendingRestore = reservation;
+        }
+      }
       const originalPrimary =
         platform === "linux" && shouldRestore ? this._readPrimarySelection() : null;
       if (shouldRestore) {
@@ -690,6 +1062,16 @@ class ClipboardManager {
           clipboard.writeText(text);
         }
         this._writePrimarySelection(text);
+      } else if (platform === "win32") {
+        // A locked or contended Windows clipboard accepts writeText() silently,
+        // so read the value back and retry. The result gates the keystroke below:
+        // an unverified write sends no Ctrl+V at all.
+        writeResult = await writeTextVerified({
+          text,
+          write: (t) => clipboard.writeText(t),
+          read: () => clipboard.readText(),
+          sleep: (ms) => new Promise((res) => setTimeout(res, ms)),
+        });
       } else {
         clipboard.writeText(text);
       }
@@ -721,6 +1103,20 @@ class ClipboardManager {
           await this.pasteMacOS(originalClipboard, options);
         }
       } else if (platform === "win32") {
+        const ctx = { text, writeResult, startTime, reservation, attempts: [] };
+        windowsCtx = ctx;
+
+        // Ctrl+V on an unverified write would paste whatever the clipboard holds
+        // now (stale or third-party text). Send no keystroke; the `finally` below
+        // settles the reservation (re-arms a carried snapshot, else releases it)
+        // and emits the "Windows paste" record.
+        if (!writeResult || writeResult.verified !== true) {
+          method = "skipped";
+          windowsOutcome = "skipped";
+          this.safeLog("⏭️ Paste keystroke skipped", { reason: "clipboard_unverified" });
+          return { pasted: false, reason: "clipboard_unverified" };
+        }
+
         const winFastPaste = this.resolveWindowsFastPasteBinary();
         if (winFastPaste) {
           method = "sendinput";
@@ -728,7 +1124,8 @@ class ClipboardManager {
           const nircmdPath = this.getNircmdPath();
           method = nircmdPath ? "nircmd" : "powershell";
         }
-        await this.pasteWindows(originalClipboard);
+        await this.pasteWindows(originalClipboard, ctx);
+        windowsOutcome = "pasted";
       } else {
         method =
           (await this.pasteLinux(originalClipboard, { ...options, originalPrimary })) ||
@@ -749,6 +1146,54 @@ class ClipboardManager {
         error: error.message,
       });
       throw error;
+    } finally {
+      // Windows only: settle a reservation that was never armed (the write or
+      // every keystroke path failed). A carried snapshot is re-armed unchanged
+      // only when this paste's own write was NOT verified: the clipboard may
+      // still hold the previous transcript, and the guard then reads `ours` and
+      // brings the user's original back. After a verified write the transcript
+      // stays on the clipboard for a manual paste (today's contract); re-arming
+      // there would rely on the guard reading `foreign`, which fails when two
+      // consecutive transcripts are identical. Otherwise the reservation is
+      // simply released.
+      let restoreState = "none";
+      if (reservation && this._pendingRestore === reservation && reservation.timeoutId === null) {
+        const writeVerified = Boolean(writeResult && writeResult.verified === true);
+        if (carried && !writeVerified) {
+          this._armWindowsRestore(
+            reservation,
+            carried.original,
+            carried.expectedText,
+            RESTORE_DELAYS.win32_fast
+          );
+          restoreState = "rearmed_carried";
+        } else {
+          this._pendingRestore = null;
+          restoreState = "released";
+        }
+      } else if (reservation) {
+        // Armed by a keystroke helper, or taken over by a newer paste first.
+        restoreState = reservation.timeoutId !== null ? "armed" : "superseded";
+      }
+
+      // Windows only: one MAIN record per paste, whatever the outcome
+      // (finding 4: a fully failed paste must still be diagnosable).
+      if (platform === "win32") {
+        try {
+          this._logWindowsPaste({
+            meta,
+            text,
+            outcome: windowsOutcome || "failed",
+            writeResult,
+            ctx: windowsCtx,
+            snapshotPlan,
+            restoreState,
+            startTime,
+          });
+        } catch {
+          // Telemetry must never replace the paste's own result or error.
+        }
+      }
     }
   }
 
@@ -880,17 +1325,17 @@ class ClipboardManager {
     });
   }
 
-  async pasteWindows(originalClipboard) {
+  async pasteWindows(originalClipboard, ctx = {}) {
     const fastPastePath = this.resolveWindowsFastPasteBinary();
 
     if (fastPastePath) {
-      return this.pasteWithFastPaste(fastPastePath, originalClipboard);
+      return this.pasteWithFastPaste(fastPastePath, originalClipboard, ctx);
     }
 
-    return this.pasteWithNircmdOrPowerShell(originalClipboard);
+    return this.pasteWithNircmdOrPowerShell(originalClipboard, ctx);
   }
 
-  async pasteWithFastPaste(fastPastePath, originalClipboard) {
+  async pasteWithFastPaste(fastPastePath, originalClipboard, ctx = {}) {
     return new Promise((resolve, reject) => {
       setTimeout(() => {
         let hasTimedOut = false;
@@ -920,6 +1365,14 @@ class ClipboardManager {
 
           const elapsed = Date.now() - startTime;
           const output = stdoutData.trim();
+          recordWindowsAttempt(ctx, {
+            method: "sendinput",
+            result: code === 0 ? "ok" : "exit_nonzero",
+            exitCode: code,
+            spawnMs: elapsed,
+            // Only the PASTE_OK fields are kept (TM-5: never the exe name).
+            stdout: parseFastPasteStdout(stdoutData),
+          });
 
           if (code === 0) {
             this.safeLog("✅ Windows fast-paste success", {
@@ -927,9 +1380,13 @@ class ClipboardManager {
               output,
             });
             if (originalClipboard != null) {
-              setTimeout(() => {
-                this._restoreClipboard(originalClipboard);
-              }, RESTORE_DELAYS.win32_nircmd);
+              ctx.restoreDelayMs = RESTORE_DELAYS.win32_fast;
+              this._armWindowsRestore(
+                ctx.reservation,
+                originalClipboard,
+                ctx.text,
+                RESTORE_DELAYS.win32_fast
+              );
             }
             resolve();
           } else {
@@ -937,40 +1394,54 @@ class ClipboardManager {
               `❌ Windows fast-paste failed (code ${code}), falling back to nircmd/PowerShell`,
               { elapsedMs: elapsed, stderr: stderrData.trim() }
             );
-            this.pasteWithNircmdOrPowerShell(originalClipboard).then(resolve).catch(reject);
+            this.pasteWithNircmdOrPowerShell(originalClipboard, ctx).then(resolve).catch(reject);
           }
         });
 
         pasteProcess.on("error", (error) => {
           if (hasTimedOut) return;
           clearTimeout(timeoutId);
+          recordWindowsAttempt(ctx, {
+            method: "sendinput",
+            result: "spawn_error",
+            exitCode: null,
+            spawnMs: Date.now() - startTime,
+            stdout: parseFastPasteStdout(stdoutData),
+          });
           this.safeLog("❌ Windows fast-paste error, falling back to nircmd/PowerShell", {
             elapsedMs: Date.now() - startTime,
             error: error.message,
           });
-          this.pasteWithNircmdOrPowerShell(originalClipboard).then(resolve).catch(reject);
+          this.pasteWithNircmdOrPowerShell(originalClipboard, ctx).then(resolve).catch(reject);
         });
 
         const timeoutId = setTimeout(() => {
           hasTimedOut = true;
+          recordWindowsAttempt(ctx, {
+            method: "sendinput",
+            result: "timeout",
+            exitCode: null,
+            spawnMs: Date.now() - startTime,
+            stdout: parseFastPasteStdout(stdoutData),
+          });
           this.safeLog("⏱️ Windows fast-paste timeout, falling back to nircmd/PowerShell");
           killProcess(pasteProcess, "SIGKILL");
           pasteProcess.removeAllListeners();
-          this.pasteWithNircmdOrPowerShell(originalClipboard).then(resolve).catch(reject);
+          this.pasteWithNircmdOrPowerShell(originalClipboard, ctx).then(resolve).catch(reject);
         }, 2000);
       }, PASTE_DELAYS.win32_fast);
     });
   }
 
-  async pasteWithNircmdOrPowerShell(originalClipboard) {
+  async pasteWithNircmdOrPowerShell(originalClipboard, ctx = {}) {
     const nircmdPath = this.getNircmdPath();
     if (nircmdPath) {
-      return this.pasteWithNircmd(nircmdPath, originalClipboard);
+      return this.pasteWithNircmd(nircmdPath, originalClipboard, ctx);
     }
-    return this.pasteWithPowerShell(originalClipboard);
+    return this.pasteWithPowerShell(originalClipboard, ctx);
   }
 
-  async pasteWithNircmd(nircmdPath, originalClipboard) {
+  async pasteWithNircmd(nircmdPath, originalClipboard, ctx = {}) {
     return new Promise((resolve, reject) => {
       const pasteDelay = PASTE_DELAYS.win32_nircmd;
       const restoreDelay = RESTORE_DELAYS.win32_nircmd;
@@ -994,6 +1465,12 @@ class ClipboardManager {
           clearTimeout(timeoutId);
 
           const elapsed = Date.now() - startTime;
+          recordWindowsAttempt(ctx, {
+            method: "nircmd",
+            result: code === 0 ? "ok" : "exit_nonzero",
+            exitCode: code,
+            spawnMs: elapsed,
+          });
 
           if (code === 0) {
             this.safeLog(`✅ nircmd paste success`, {
@@ -1001,9 +1478,8 @@ class ClipboardManager {
               restoreDelayMs: restoreDelay,
             });
             if (originalClipboard != null) {
-              setTimeout(() => {
-                this._restoreClipboard(originalClipboard);
-              }, restoreDelay);
+              ctx.restoreDelayMs = restoreDelay;
+              this._armWindowsRestore(ctx.reservation, originalClipboard, ctx.text, restoreDelay);
             }
             resolve();
           } else {
@@ -1011,7 +1487,7 @@ class ClipboardManager {
               elapsedMs: elapsed,
               stderr: errorOutput,
             });
-            this.pasteWithPowerShell(originalClipboard).then(resolve).catch(reject);
+            this.pasteWithPowerShell(originalClipboard, ctx).then(resolve).catch(reject);
           }
         });
 
@@ -1019,26 +1495,38 @@ class ClipboardManager {
           if (hasTimedOut) return;
           clearTimeout(timeoutId);
           const elapsed = Date.now() - startTime;
+          recordWindowsAttempt(ctx, {
+            method: "nircmd",
+            result: "spawn_error",
+            exitCode: null,
+            spawnMs: elapsed,
+          });
           this.safeLog(`❌ nircmd error, falling back to PowerShell`, {
             elapsedMs: elapsed,
             error: error.message,
           });
-          this.pasteWithPowerShell(originalClipboard).then(resolve).catch(reject);
+          this.pasteWithPowerShell(originalClipboard, ctx).then(resolve).catch(reject);
         });
 
         const timeoutId = setTimeout(() => {
           hasTimedOut = true;
           const elapsed = Date.now() - startTime;
+          recordWindowsAttempt(ctx, {
+            method: "nircmd",
+            result: "timeout",
+            exitCode: null,
+            spawnMs: elapsed,
+          });
           this.safeLog(`⏱️ nircmd timeout, falling back to PowerShell`, { elapsedMs: elapsed });
           killProcess(pasteProcess, "SIGKILL");
           pasteProcess.removeAllListeners();
-          this.pasteWithPowerShell(originalClipboard).then(resolve).catch(reject);
+          this.pasteWithPowerShell(originalClipboard, ctx).then(resolve).catch(reject);
         }, 2000);
       }, pasteDelay);
     });
   }
 
-  async pasteWithPowerShell(originalClipboard) {
+  async pasteWithPowerShell(originalClipboard, ctx = {}) {
     return new Promise((resolve, reject) => {
       const pasteDelay = PASTE_DELAYS.win32_pwsh;
       const restoreDelay = RESTORE_DELAYS.win32_pwsh;
@@ -1071,6 +1559,12 @@ class ClipboardManager {
           clearTimeout(timeoutId);
 
           const elapsed = Date.now() - startTime;
+          recordWindowsAttempt(ctx, {
+            method: "powershell",
+            result: code === 0 ? "ok" : "exit_nonzero",
+            exitCode: code,
+            spawnMs: elapsed,
+          });
 
           if (code === 0) {
             this.safeLog(`✅ PowerShell paste success`, {
@@ -1078,9 +1572,8 @@ class ClipboardManager {
               restoreDelayMs: restoreDelay,
             });
             if (originalClipboard != null) {
-              setTimeout(() => {
-                this._restoreClipboard(originalClipboard);
-              }, restoreDelay);
+              ctx.restoreDelayMs = restoreDelay;
+              this._armWindowsRestore(ctx.reservation, originalClipboard, ctx.text, restoreDelay);
             }
             resolve();
           } else {
@@ -1101,6 +1594,12 @@ class ClipboardManager {
           if (hasTimedOut) return;
           clearTimeout(timeoutId);
           const elapsed = Date.now() - startTime;
+          recordWindowsAttempt(ctx, {
+            method: "powershell",
+            result: "spawn_error",
+            exitCode: null,
+            spawnMs: elapsed,
+          });
           this.safeLog(`❌ PowerShell paste error`, {
             elapsedMs: elapsed,
             error: error.message,
@@ -1115,6 +1614,12 @@ class ClipboardManager {
         const timeoutId = setTimeout(() => {
           hasTimedOut = true;
           const elapsed = Date.now() - startTime;
+          recordWindowsAttempt(ctx, {
+            method: "powershell",
+            result: "timeout",
+            exitCode: null,
+            spawnMs: elapsed,
+          });
           this.safeLog(`⏱️ PowerShell paste timeout`, { elapsedMs: elapsed });
           killProcess(pasteProcess, "SIGKILL");
           pasteProcess.removeAllListeners();
